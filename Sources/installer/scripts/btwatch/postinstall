@@ -1,0 +1,6 @@
+#!/bin/bash
+. "$(dirname "$0")/common.sh"
+P=/Library/LaunchDaemons/local.l450.btwatch.plist
+install -o root -g wheel -m 644 "$L450/launchd/local.l450.btwatch.plist" "$P"
+launchctl bootstrap system "$P" && echo "btwatch started"
+exit 0

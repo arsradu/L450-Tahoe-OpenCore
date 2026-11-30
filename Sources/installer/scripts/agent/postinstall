@@ -1,0 +1,10 @@
+#!/bin/bash
+# /Library/LaunchAgents: loads for every user at login; started now for the logged-in user
+. "$(dirname "$0")/common.sh"
+P=/Library/LaunchAgents/local.l450.agent.plist
+install -o root -g wheel -m 644 "$L450/launchd/local.l450.agent.plist" "$P"
+u=$(console_user)
+if [ -n "$u" ]; then
+	launchctl bootstrap "gui/$(id -u "$u")" "$P" && echo "l450-agent started for $u"
+fi
+exit 0

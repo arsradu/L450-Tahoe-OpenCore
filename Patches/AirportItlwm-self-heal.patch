@@ -1,0 +1,227 @@
+diff --git a/AirportItlwm/AirportItlwm.cpp b/AirportItlwm/AirportItlwm.cpp
+index 3cd3013..54d7183 100644
+--- a/AirportItlwm/AirportItlwm.cpp
++++ b/AirportItlwm/AirportItlwm.cpp
+@@ -29,6 +29,9 @@ bool AirportItlwm::init(OSDictionary *properties)
+     bool ret = super::init(properties);
+     awdlSyncEnable = true;
+     power_state = 0;
++    stuckSince = 0;
++    lastRecover = 0;
++    recoverCount = 0;
+     memset(geo_location_cc, 0, sizeof(geo_location_cc));
+     return ret;
+ }
+@@ -647,6 +650,53 @@ void AirportItlwm::disableAdapter(IONetworkInterface *netif)
+     fHalService->disable(netif);
+ }
+ 
++/*
++ * Self-heal for a failed hardware init (seen after S3 wake on a ThinkPad L450 / 7265):
++ * Wi-Fi power is on and the ifnet is IFF_UP, but the HAL never reached IFF_RUNNING, so
++ * ic_state stays INIT and every scan request fails with EINVAL. enable() is a no-op in that
++ * state ("already in activating state") and setPOWER(ON) skips enableAdapter() because
++ * IFF_UP is set, so nothing retries until Wi-Fi is switched off and on by hand.
++ * Do that same off/on here once the state has persisted for STUCK_NS (a normal wake reaches
++ * RUNNING well within a second), at most once per RETRY_NS.
++ */
++#define L450_STUCK_NS  (8ULL * NSEC_PER_SEC)
++#define L450_RETRY_NS  (30ULL * NSEC_PER_SEC)
++
++bool AirportItlwm::recoverIfStuck()
++{
++    struct ieee80211com *ic = fHalService->get80211Controller();
++    struct _ifnet *ifp = &ic->ic_ac.ac_if;
++    uint64_t now, ns;
++
++    if (!power_state || !(ifp->if_flags & IFF_UP) || (ifp->if_flags & IFF_RUNNING) ||
++        ic->ic_state > IEEE80211_S_INIT) {
++        stuckSince = 0;
++        return false;
++    }
++    clock_get_uptime(&now);
++    if (stuckSince == 0) {
++        stuckSince = now;
++        return false;
++    }
++    absolutetime_to_nanoseconds(now - stuckSince, &ns);
++    if (ns < L450_STUCK_NS)
++        return false;
++    if (lastRecover) {
++        absolutetime_to_nanoseconds(now - lastRecover, &ns);
++        if (ns < L450_RETRY_NS)
++            return false;
++    }
++    lastRecover = now;
++    stuckSince = 0;
++    recoverCount++;
++    IOLog("itlwm: self-heal #%u: Wi-Fi on and IFF_UP but not running (state %d), re-initialising adapter\n",
++          recoverCount, ic->ic_state);
++    setProperty("SelfHealCount", recoverCount, 32);
++    disableAdapter(fNetIf);
++    enableAdapter(fNetIf);
++    return true;
++}
++
+ IOReturn AirportItlwm::getHardwareAddress(IOEthernetAddress *addrP)
+ {
+     if (IEEE80211_ADDR_EQ(etheranyaddr, fHalService->get80211Controller()->ic_myaddr))
+diff --git a/AirportItlwm/AirportItlwm.hpp b/AirportItlwm/AirportItlwm.hpp
+index 2bd0ceb..7fa53cf 100644
+--- a/AirportItlwm/AirportItlwm.hpp
++++ b/AirportItlwm/AirportItlwm.hpp
+@@ -104,6 +104,7 @@ public:
+     static void eventHandler(struct ieee80211com *, int, void *);
+     IOReturn enableAdapter(IONetworkInterface *netif);
+     void disableAdapter(IONetworkInterface *netif);
++    bool recoverIfStuck();
+     
+     //IO80211
+     virtual IOReturn getHardwareAddressForInterface(IO80211Interface* netif,
+@@ -256,6 +257,9 @@ public:
+     
+     //IO80211
+     uint8_t power_state;
++    uint64_t stuckSince;
++    uint64_t lastRecover;
++    uint32_t recoverCount;
+     struct ieee80211_node *fNextNodeToSend;
+     bool fScanResultWrapping;
+     IOTimerEventSource *scanSource;
+diff --git a/AirportItlwm/AirportItlwmSkywalkInterface.cpp b/AirportItlwm/AirportItlwmSkywalkInterface.cpp
+index 7ac518c..0a9921b 100644
+--- a/AirportItlwm/AirportItlwmSkywalkInterface.cpp
++++ b/AirportItlwm/AirportItlwmSkywalkInterface.cpp
+@@ -920,8 +920,11 @@ setSCAN_REQ(struct apple80211_scan_data *sd)
+ #endif
+     if (fScanResultWrapping)
+         return 22;
+-    if (ic->ic_state <= IEEE80211_S_INIT)
++    if (ic->ic_state <= IEEE80211_S_INIT) {
++        instance->recoverIfStuck();
+         return 22;
++    }
++    instance->stuckSince = 0;
+     if (sd->scan_type == APPLE80211_SCAN_TYPE_FAST || sd->scan_type == APPLE80211_SCAN_TYPE_PASSIVE) {
+         if (scanSource) {
+             scanSource->setTimeoutMS(100);
+diff --git a/AirportItlwm/AirportItlwmV2.cpp b/AirportItlwm/AirportItlwmV2.cpp
+index 9d0485f..c8c60c1 100644
+--- a/AirportItlwm/AirportItlwmV2.cpp
++++ b/AirportItlwm/AirportItlwmV2.cpp
+@@ -102,6 +102,9 @@ bool AirportItlwm::init(OSDictionary *properties)
+     bool ret = super::init(properties);
+     awdlSyncEnable = true;
+     power_state = 0;
++    stuckSince = 0;
++    lastRecover = 0;
++    recoverCount = 0;
+     memset(geo_location_cc, 0, sizeof(geo_location_cc));
+     return ret;
+ }
+@@ -881,6 +884,53 @@ void AirportItlwm::disableAdapter(IONetworkInterface *netif)
+     fHalService->disable(netif);
+ }
+ 
++/*
++ * Self-heal for a failed hardware init (seen after S3 wake on a ThinkPad L450 / 7265):
++ * Wi-Fi power is on and the ifnet is IFF_UP, but the HAL never reached IFF_RUNNING, so
++ * ic_state stays INIT and every scan request fails with EINVAL. enable() is a no-op in that
++ * state ("already in activating state") and setPOWER(ON) skips enableAdapter() because
++ * IFF_UP is set, so nothing retries until Wi-Fi is switched off and on by hand.
++ * Do that same off/on here once the state has persisted for STUCK_NS (a normal wake reaches
++ * RUNNING well within a second), at most once per RETRY_NS.
++ */
++#define L450_STUCK_NS  (8ULL * NSEC_PER_SEC)
++#define L450_RETRY_NS  (30ULL * NSEC_PER_SEC)
++
++bool AirportItlwm::recoverIfStuck()
++{
++    struct ieee80211com *ic = fHalService->get80211Controller();
++    struct _ifnet *ifp = &ic->ic_ac.ac_if;
++    uint64_t now, ns;
++
++    if (!power_state || !(ifp->if_flags & IFF_UP) || (ifp->if_flags & IFF_RUNNING) ||
++        ic->ic_state > IEEE80211_S_INIT) {
++        stuckSince = 0;
++        return false;
++    }
++    clock_get_uptime(&now);
++    if (stuckSince == 0) {
++        stuckSince = now;
++        return false;
++    }
++    absolutetime_to_nanoseconds(now - stuckSince, &ns);
++    if (ns < L450_STUCK_NS)
++        return false;
++    if (lastRecover) {
++        absolutetime_to_nanoseconds(now - lastRecover, &ns);
++        if (ns < L450_RETRY_NS)
++            return false;
++    }
++    lastRecover = now;
++    stuckSince = 0;
++    recoverCount++;
++    IOLog("itlwm: self-heal #%u: Wi-Fi on and IFF_UP but not running (state %d), re-initialising adapter\n",
++          recoverCount, ic->ic_state);
++    setProperty("SelfHealCount", recoverCount, 32);
++    disableAdapter(bsdInterface);
++    enableAdapter(bsdInterface);
++    return true;
++}
++
+ IOReturn AirportItlwm::
+ tsleepHandler(OSObject* owner, void* arg0, void* arg1, void* arg2, void* arg3)
+ {
+diff --git a/AirportItlwm/AirportItlwmV2.hpp b/AirportItlwm/AirportItlwmV2.hpp
+index 2c2f74c..60b27ba 100644
+--- a/AirportItlwm/AirportItlwmV2.hpp
++++ b/AirportItlwm/AirportItlwmV2.hpp
+@@ -104,6 +104,7 @@ public:
+     static void eventHandler(struct ieee80211com *, int, void *);
+     IOReturn enableAdapter(IONetworkInterface *netif);
+     void disableAdapter(IONetworkInterface *netif);
++    bool recoverIfStuck();
+     bool initCCLogs();
+     
+     virtual IO80211WorkQueue *getWorkQueue() override;
+@@ -209,6 +210,9 @@ public:
+     
+     //IO80211
+     uint8_t power_state;
++    uint64_t stuckSince;
++    uint64_t lastRecover;
++    uint32_t recoverCount;
+     struct ieee80211_node *fNextNodeToSend;
+     bool fScanResultWrapping;
+     IOTimerEventSource *scanSource;
+diff --git a/AirportItlwm/AirportSTAIOCTL.cpp b/AirportItlwm/AirportSTAIOCTL.cpp
+index c87deee..6ad14bb 100644
+--- a/AirportItlwm/AirportSTAIOCTL.cpp
++++ b/AirportItlwm/AirportSTAIOCTL.cpp
+@@ -1342,8 +1342,11 @@ setSCAN_REQ(OSObject *object,
+ #endif
+     if (fScanResultWrapping)
+         return 22;
+-    if (ic->ic_state <= IEEE80211_S_INIT)
++    if (ic->ic_state <= IEEE80211_S_INIT) {
++        recoverIfStuck();
+         return 22;
++    }
++    stuckSince = 0;
+     if (sd->scan_type == APPLE80211_SCAN_TYPE_FAST || sd->scan_type == APPLE80211_SCAN_TYPE_PASSIVE) {
+         if (scanSource) {
+             scanSource->setTimeoutMS(100);
+@@ -1380,8 +1383,11 @@ setSCAN_REQ_MULTIPLE(OSObject *object, struct apple80211_scan_multiple_data *sd)
+ #endif
+     if (fScanResultWrapping)
+         return 22;
+-    if (ic->ic_state <= IEEE80211_S_INIT)
++    if (ic->ic_state <= IEEE80211_S_INIT) {
++        recoverIfStuck();
+         return 22;
++    }
++    stuckSince = 0;
+     ieee80211_begin_cache_bgscan(&ic->ic_ac.ac_if);
+     if (scanSource) {
+         scanSource->setTimeoutMS(100);

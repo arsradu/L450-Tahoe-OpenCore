@@ -1,0 +1,32 @@
+diff --git a/IntelBluetoothFirmware/USBDeviceController.cpp b/IntelBluetoothFirmware/USBDeviceController.cpp
+index 2945fc7..6e6ccbd 100644
+--- a/IntelBluetoothFirmware/USBDeviceController.cpp
++++ b/IntelBluetoothFirmware/USBDeviceController.cpp
+@@ -73,15 +73,15 @@ free()
+ {
+     XYLog("%s\n", __PRETTY_FUNCTION__);
+     if (m_pBulkWritePipe) {
+-        m_pBulkWritePipe->abort();
++        m_pBulkWritePipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, NULL);
+         OSSafeReleaseNULL(m_pBulkWritePipe);
+     }
+     if (m_pBulkReadPipe) {
+-        m_pBulkReadPipe->abort();
++        m_pBulkReadPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, NULL);
+         OSSafeReleaseNULL(m_pBulkReadPipe);
+     }
+     if (m_pInterruptReadPipe) {
+-        m_pInterruptReadPipe->abort();
++        m_pInterruptReadPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, NULL);
+         OSSafeReleaseNULL(m_pInterruptReadPipe);
+     }
+     if (mReadBuffer) {
+@@ -253,7 +253,7 @@ interruptPipeRead(void *buf, uint32_t buf_size, uint32_t *size, uint32_t timeout
+         IOLockLock(_hciLock);
+         if (IOLockSleepDeadline(_hciLock, this, deadline, THREAD_INTERRUPTIBLE) != THREAD_AWAKENED) {
+             IOLockUnlock(_hciLock);
+-            m_pInterruptReadPipe->abort();
++            m_pInterruptReadPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, NULL);
+             XYLog("%s Timeout\n", __FUNCTION__);
+             return kIOReturnTimeout;
+         }

@@ -1,0 +1,968 @@
+diff --git a/VoodooRMI/Functions/Input/RMITrackpadFunction.cpp b/VoodooRMI/Functions/Input/RMITrackpadFunction.cpp
+index b0fcd65..1d52daf 100644
+--- a/VoodooRMI/Functions/Input/RMITrackpadFunction.cpp
++++ b/VoodooRMI/Functions/Input/RMITrackpadFunction.cpp
+@@ -17,6 +17,8 @@ OSDefineMetaClassAndStructors(RMITrackpadFunction, RMIFunction)
+ #define super RMIFunction
+ 
+ #define RMI_2D_MAX_Z 140
++#define MF_LIFT_FRAMES 3     // rigid hand: empty frames bridged before the hand counts as lifted
++#define MF_LIFT_MS 60        // ... and the time after an empty frame with no report that lifts it
+ #define RMI_2D_MIN_ZONE_VEL 10
+ #define RMI_2D_MIN_ZONE_Y_VEL 6
+ #define RMI_MT2_MAX_PRESSURE 255
+@@ -82,9 +84,53 @@ bool RMITrackpadFunction::start(IOService *provider)
+         transducer.isValid = 1;
+     }
+     
++    mfLock = IOLockAlloc();
++    mfWorkLoop = IOWorkLoop::workLoop();
++    if (mfLock && mfWorkLoop) {
++        mfLiftTimer = IOTimerEventSource::timerEventSource(this,
++            OSMemberFunctionCast(IOTimerEventSource::Action, this, &RMITrackpadFunction::liftTimeout));
++        if (mfLiftTimer && mfWorkLoop->addEventSource(mfLiftTimer) != kIOReturnSuccess)
++            OSSafeReleaseNULL(mfLiftTimer);
++    }
++
+     return super::start(provider);
+ }
+ 
++void RMITrackpadFunction::stop(IOService *provider)
++{
++    if (mfLiftTimer) {
++        mfLiftTimer->cancelTimeout();
++        mfWorkLoop->removeEventSource(mfLiftTimer);
++        OSSafeReleaseNULL(mfLiftTimer);
++    }
++    OSSafeReleaseNULL(mfWorkLoop);
++    if (mfLock) {
++        IOLockFree(mfLock);
++        mfLock = nullptr;
++    }
++    super::stop(provider);
++}
++
++// L450 lift grace: no report came after the empty frame, so the hand really was lifted
++void RMITrackpadFunction::liftTimeout(OSObject *owner, IOTimerEventSource *timer)
++{
++    if (!mfLock)
++        return;
++    IOLockLock(mfLock);
++    uint64_t now, ns;
++    clock_get_uptime(&now);
++    absolutetime_to_nanoseconds(now, &ns);
++    if (mfRigid && mfGapFrames && ns - mfLastReportNs >= MF_LIFT_MS * 1000000ULL / 2) {
++        RMI2DSensorReport r {};
++        r.fingers = 0;
++        r.timestamp = now;
++        mfForceLift = true;
++        handleReportLocked(&r);
++        mfForceLift = false;
++    }
++    IOLockUnlock(mfLock);
++}
++
+ IOReturn RMITrackpadFunction::message(UInt32 type, IOService *provider, void *argument)
+ {
+     switch (type)
+@@ -146,6 +192,18 @@ size_t RMITrackpadFunction::checkInZone(VoodooInputTransducer &obj) {
+  * This checks for force touch on Clickpads only, where the trackpad is able to be pressed down.
+  */
+ void RMITrackpadFunction::handleReport(RMI2DSensorReport *report)
++{
++    if (!mfLock) {
++        handleReportLocked(report);
++        return;
++    }
++    IOLockLock(mfLock);
++    absolutetime_to_nanoseconds(report->timestamp, &mfLastReportNs);
++    handleReportLocked(report);
++    IOLockUnlock(mfLock);
++}
++
++void RMITrackpadFunction::handleReportLocked(RMI2DSensorReport *report)
+ {
+     int validFingerCount = 0;
+     const RmiConfiguration &conf = getConfiguration();
+@@ -154,6 +212,19 @@ void RMITrackpadFunction::handleReport(RMI2DSensorReport *report)
+                           ((report->timestamp - lastTrackpointTS) < (conf.disableWhileTrackpointTimeout * MILLI_TO_NANO));
+     
+     size_t maxIdx = report->fingers > MAX_FINGERS ? MAX_FINGERS : report->fingers;
++    // L450: the packet only covers the slots up to the last finger the sensor still sees (SMBus
++    // packet size varies), so when the fingers merge into one blob in slot 0 the slots of the held
++    // and virtual fingers fell outside the report, were dropped, and macOS saw 3 -> 1 fingers:
++    // the three-finger drag ended and the pointer followed the blob (raw log 2026-11-27 15.47 s).
++    // Keep every slot that was active in the last frame in the report, as "no finger".
++    for (size_t i = maxIdx; i < MAX_FINGERS; i++)
++        if (mfWasActive[i]) {
++            for (size_t j = maxIdx; j <= i; j++)
++                report->objs[j] = {};
++            maxIdx = i + 1;
++        }
++    for (size_t i = 0; i < maxIdx; i++)
++        mfPrevState[i] = fingerState[i];
+     for (int i = 0; i < maxIdx; i++) {
+         rmi_2d_sensor_abs_object obj = report->objs[i];
+         
+@@ -207,6 +278,8 @@ void RMITrackpadFunction::handleReport(RMI2DSensorReport *report)
+             }
+                 /* fall through */
+             case RMI_FINGER_VALID:
++                if (obj.z > RMI_2D_MAX_Z)
++                    mfZInvalid++;
+                 if (obj.z > RMI_2D_MAX_Z ||
+                     obj.wx > conf.palmRejectionMaxObjWidth ||
+                     obj.wy > conf.palmRejectionMaxObjHeight ||
+@@ -261,6 +334,9 @@ void RMITrackpadFunction::handleReport(RMI2DSensorReport *report)
+         if (isGesture &&
+             fingerState[i] == RMI_FINGER_STARTED_IN_ZONE) {
+             trans.isTransducerActive = true;
++            // L450: once part of a 3+ finger gesture, keep the finger valid; otherwise it drops
++            // out (and takes the gesture with it) as soon as another finger flickers away
++            fingerState[i] = RMI_FINGER_VALID;
+         }
+         
+         if (trans.isTransducerActive) {
+@@ -279,6 +355,9 @@ void RMITrackpadFunction::handleReport(RMI2DSensorReport *report)
+         }
+     }
+     
++    stabiliseMultiFinger(maxIdx, report);
++    recordRawFrame(maxIdx, report);
++
+     inputEvent.transducers[0].isPhysicalButtonDown = clickpadState;
+     inputEvent.contact_count = maxIdx;
+     inputEvent.timestamp = report->timestamp;
+@@ -289,6 +368,754 @@ void RMITrackpadFunction::handleReport(RMI2DSensorReport *report)
+     }
+ }
+ 
++/**
++ * L450 multi-finger stabiliser (only acts while 3 or more fingers are down).
++ * Low-resolution sensors (ThinkPad L450: 18x10 electrodes) merge two adjacent fingers into one
++ * blob for a few frames. The finger count then flickers 3 -> 2 -> 3 and the merged finger jumps
++ * to the blob centre, so macOS keeps ending and restarting three-finger drag and the window jumps.
++ *  - hold: a finger that vanishes while others stay down is kept for up to MF_HOLD_FRAMES,
++ *    moving with the rest of the hand
++ *  - jump absorber: a finger whose motion differs from the hand's by more than MF_JUMP in one
++ *    frame gets an offset that cancels the jump; it stays until the finger lifts
++ *  - step limit: in multi-finger mode no reported position moves more than MF_MAX_STEP per frame
++ *    (it catches up over the next frames), so a leftover jump cannot become a flick in macOS
++ */
++#define MF_HOLD_FRAMES 150  // 1.5 s at 100 Hz (merges can last long in a drag; holds end on lift)
++#define MF_JUMP 40          // sensor units per frame (2 mm on this pad, 20 units/mm); was 1 mm,
++                            // which with the least-moving-finger reference ate real motion
++#define MF_DOUBLE_PCT 145   // contact size >= 145 % of a normal single finger ...
++#define MF_DOUBLE_PAIR_PCT 135 // ... and >= 135 % of the other finger down = two merged fingers
++#define MF_DOUBLE_LAND_FRAMES 20   // 200 ms: merged contacts showed their width up to 11 frames after landing
++#define MF_LAND_FRAMES 15    // 150 ms landing phase of a touch
++#define MF_WIDE 5            // contact width (wx or wy) of two merged fingers
++#define MF_HAND_ACCEL 6      // max hand speed change per frame with one tracked finger (0.3 mm)
++#define MF_SMOOTH 8          // 3+ finger smoothing: move 8/16 of the way to the new position per frame
++#define MF_MAX_STEP 50       // multi-finger mode: output moves at most 2.5 mm per frame (0.25 m/s)
++#define MF_PHANTOM_DIST 200 // virtual finger 10 mm beside the double contact
++
++static inline int mfClamp(int v, int max) { return v < 0 ? 0 : (v > max ? max : v); }
++static inline int mfClampSigned(int v, int lim) { return v < -lim ? -lim : (v > lim ? lim : v); }
++
++void RMITrackpadFunction::stabiliseMultiFinger(size_t maxIdx, RMI2DSensorReport *report)
++{
++    int rawX[MAX_FINGERS], rawY[MAX_FINGERS];
++    bool present[MAX_FINGERS];
++    int nowActive = 0;
++
++    for (size_t i = 0; i < maxIdx; i++) {
++        const rmi_2d_sensor_abs_object &obj = report->objs[i];
++        present[i] = obj.type == RMI_2D_OBJECT_FINGER ||
++                     obj.type == RMI_2D_OBJECT_STYLUS ||
++                     obj.type == RMI_2D_OBJECT_INACCURATE;
++        rawX[i] = obj.x;
++        rawY[i] = (int) data.maxY - (int) obj.y;
++        if (inputEvent.transducers[i].isTransducerActive)
++            nowActive++;
++    }
++
++    // Once three fingers were seen in this touch, stay in multi-finger mode until the hand lifts:
++    // the sensor can report a single wide contact for several frames in the middle of a drag
++    // (raw log 2026-11-21 14.29 s), and dropping the held fingers then ended the drag and let
++    // the pointer follow that teleporting contact.
++    // A wide contact (MF_WIDE) is two merged fingers, so "two contacts, one of them wide" is three
++    // fingers too (raw log 2026-11-27, Sequoia: a whole three-finger drag reported as one wide and
++    // one normal contact never entered multi-finger mode, and its 8 mm jumps reached macOS). That
++    // case only gets the step limit below (mfSessionWide): treating it as full multi-finger mode
++    // (v17) made the jump absorber eat real hand motion - the hand reference is the least-moving
++    // contact, and with two blobs that is often a blob that stalls for a frame.
++    int presentAny = 0, wideAny = 0;
++    for (size_t i = 0; i < maxIdx; i++)
++        if (present[i]) {
++            presentAny++;
++            if (max(report->objs[i].wx, report->objs[i].wy) >= MF_WIDE)
++                wideAny++;
++        }
++    if (presentAny == 0)
++        mfSessionMulti = mfSessionWide = false;
++    else {
++        // also when macOS was sent 3+ fingers (held or virtual ones included): the drag runs from
++        // then on, even if the sensor itself never reported three contacts (raw log 2026-11-27:
++        // two contacts + a virtual finger; when they merged into one blob that blob jumped 25 mm
++        // to the other finger and, outside multi-finger mode, nothing absorbed it)
++        if (nowActive >= 3 || mfPrevActive >= 3)
++            mfSessionMulti = true;
++        if (presentAny >= 2 && presentAny + wideAny >= 3)
++            mfSessionWide = true;
++    }
++    const bool multi = nowActive >= 3 || mfPrevActive >= 3 || mfSessionMulti;
++
++    /*
++     * Landing filter: while fingers are still landing (first MF_LAND_FRAMES of a touch), the sensor
++     * often sees one or two fat contacts whose centre shifts 5-10 mm per frame as the other fingers
++     * come down. macOS then moves the pointer (one contact) and the drag starts from the jumped
++     * spot. During that phase, if there is a fat contact or 3+ fingers, contacts keep their
++     * position (motion is absorbed into the offset). One or two normal fingers (pointer, scroll)
++     * are not affected.
++     */
++    int presentNow = 0;
++    bool anyFat = false;
++    for (size_t i = 0; i < maxIdx; i++) {
++        if (!present[i])
++            continue;
++        presentNow++;
++        // width only: a single finger pressed firmly has a big Z but stays 1-3 wide, and
++        // filtering on Z swallowed the start of normal pointer moves
++        if (max(report->objs[i].wx, report->objs[i].wy) >= MF_WIDE)
++            anyFat = true;
++    }
++    if (presentNow == 0)
++        mfSessionFrames = 0;
++    else if (mfSessionFrames < 255)
++        mfSessionFrames++;
++    const bool landing = presentNow > 0 && mfSessionFrames <= MF_LAND_FRAMES &&
++                         (anyFat || presentNow >= 3);
++
++    // Hand motion: the smallest one-frame motion of the fingers tracked in the last frame
++    // (a merged or splitting finger jumps; the others move with the hand)
++    // With 3+ tracked fingers the median motion is used (per axis): it ignores both a jumping and a
++    // stalled contact. The least-moving finger (still used with 1-2 tracked fingers) made the hand
++    // look still whenever one blob stalled for a frame, and the others' real motion was absorbed
++    // as "jumps" (raw log 2026-11-27: a 58 mm drag reached macOS as 4 mm).
++    int refDx = 0, refDy = 0, best = 1 << 30, nRef = 0;
++    int mdx[MAX_FINGERS], mdy[MAX_FINGERS];
++    bool haveRef = false;
++    for (size_t i = 0; i < maxIdx; i++) {
++        if (!present[i] || !mfWasActive[i] || mfHoldFrames[i] ||
++            !inputEvent.transducers[i].isTransducerActive)
++            continue;
++        int dx = rawX[i] - mfLastRawX[i], dy = rawY[i] - mfLastRawY[i];
++        mdx[nRef] = dx;
++        mdy[nRef] = dy;
++        nRef++;
++        // with 1-2 tracked fingers: the one that moves most like the hand did in the last frame
++        // (a stalled blob and a jumping blob both differ from it; at the start of a touch the hand
++        // motion is 0, so this is the least-moving finger)
++        const int d = abs(dx - mfHandDx) + abs(dy - mfHandDy);
++        if (d < best) {
++            best = d;
++            refDx = dx;
++            refDy = dy;
++            haveRef = true;
++        }
++    }
++    if (nRef >= 3) {
++        for (int a = 1; a < nRef; a++)          // insertion sort, at most MAX_FINGERS values
++            for (int b = a; b > 0 && mdx[b - 1] > mdx[b]; b--) { int t = mdx[b]; mdx[b] = mdx[b - 1]; mdx[b - 1] = t; }
++        for (int a = 1; a < nRef; a++)
++            for (int b = a; b > 0 && mdy[b - 1] > mdy[b]; b--) { int t = mdy[b]; mdy[b] = mdy[b - 1]; mdy[b - 1] = t; }
++        refDx = mdx[nRef / 2];
++        refDy = mdy[nRef / 2];
++    }
++    // With a single tracked finger (the others held or virtual) a jump of that finger would move
++    // the whole hand: let the hand speed change by at most MF_JUMP per frame
++    // (raw log: that single finger is often a wide merged contact that teleports several mm per
++    // frame for a few frames; a 1 mm/frame ramp still let 3-4 mm steps through, so ramp gently)
++    if (multi && haveRef && nRef < 2) {
++        refDx = mfHandDx + mfClampSigned(refDx - mfHandDx, MF_HAND_ACCEL);
++        refDy = mfHandDy + mfClampSigned(refDy - mfHandDy, MF_HAND_ACCEL);
++    }
++    if (landing)
++        refDx = refDy = 0;
++    mfHandDx = haveRef ? refDx : 0;
++    mfHandDy = haveRef ? refDy : 0;
++
++    for (size_t i = 0; i < maxIdx; i++) {
++        auto &t = inputEvent.transducers[i];
++
++        if (!present[i]) {
++            if ((int) i == mfPhantomSlot)
++                continue;   // the virtual finger is placed by its own code below
++            const int hx = (int) t.currentCoordinates.x + refDx, hy = (int) t.currentCoordinates.y + refDy;
++            // a held finger that would leave the pad has really been lifted off its edge
++            const bool onPad = hx >= 0 && hx <= data.maxX && hy >= 0 && hy <= data.maxY;
++            if (multi && nowActive >= 1 && mfWasActive[i] && onPad &&
++                mfPrevState[i] == RMI_FINGER_VALID && mfHoldFrames[i] < MF_HOLD_FRAMES) {
++                // Hold the vanished finger; currentCoordinates still holds its last reported position
++                mfHoldFrames[i]++;
++                mfHolds++;
++                fingerState[i] = RMI_FINGER_VALID;
++                t.isTransducerActive = true;
++                t.timestamp = report->timestamp;
++                t.previousCoordinates = t.currentCoordinates;
++                t.currentCoordinates.x = hx;
++                t.currentCoordinates.y = hy;
++
++                // The second loop freed its finger type; take the same one back if possible
++                MT2FingerType type = mfLastType[i];
++                if (type != kMT2FingerTypeUndefined && type != kMT2FingerTypePalm && freeFingerTypes[type]) {
++                    freeFingerTypes[type] = false;
++                    t.fingerType = type;
++                } else if (t.fingerType == kMT2FingerTypeUndefined) {
++                    t.fingerType = getFingerType();
++                }
++            }
++            continue;
++        }
++
++        if (!t.isTransducerActive || fingerState[i] == RMI_FINGER_FORCE_TOUCH)
++            continue;
++
++        if (mfHoldFrames[i]) {
++            // Back after a hold: continue from the held estimate, not from the raw position
++            mfOffX[i] = (int) t.previousCoordinates.x + refDx - rawX[i];
++            mfOffY[i] = (int) t.previousCoordinates.y + refDy - rawY[i];
++            mfHoldFrames[i] = 0;
++        } else if (!mfWasActive[i]) {
++            mfOffX[i] = mfOffY[i] = 0;
++        } else if (landing) {
++            mfOffX[i] -= rawX[i] - mfLastRawX[i];
++            mfOffY[i] -= rawY[i] - mfLastRawY[i];
++            mfLandingFrames++;
++        } else if (multi && haveRef) {
++            int dx = rawX[i] - mfLastRawX[i] - refDx;
++            int dy = rawY[i] - mfLastRawY[i] - refDy;
++            if (abs(dx) > MF_JUMP || abs(dy) > MF_JUMP) {
++                mfOffX[i] -= dx;
++                mfOffY[i] -= dy;
++                mfJumps++;
++            }
++        }
++
++        if (mfOffX[i] || mfOffY[i]) {
++            t.currentCoordinates.x = mfClamp(rawX[i] + mfOffX[i], data.maxX);
++            t.currentCoordinates.y = mfClamp(rawY[i] + mfOffY[i], data.maxY);
++            // no fading: a fading offset is motion of its own and moves the dragged window
++        }
++    }
++
++    /*
++     * Double contacts: two fingers side by side are often reported as ONE fat contact from the
++     * moment they touch, so three fingers arrive as two contacts and macOS never sees a
++     * three-finger gesture. A contact counts as double when its size (Z) is at least
++     * MF_DOUBLE_PCT % of a normal single finger (learnt from one-finger use), either when it
++     * lands or while a 3+ finger gesture is running. While exactly two fingers are active and
++     * one of them is double, a virtual third finger is reported next to it.
++     */
++    // Real contacts this frame; the smallest one is the reference for a normal finger
++    int presentCount = 0, minZ = 1 << 30;
++    for (size_t i = 0; i < maxIdx; i++) {
++        if (!present[i])
++            continue;
++        presentCount++;
++        if (report->objs[i].z < minZ)
++            minZ = report->objs[i].z;
++    }
++    if (presentCount == 0)
++        mfSawThree = false;
++    else if (presentCount >= 3)
++        mfSawThree = true;
++
++    int activeNow = 0, presentActive = 0, doubleIdx = -1, otherIdx = -1;
++    for (size_t i = 0; i < maxIdx; i++) {
++        auto &t = inputEvent.transducers[i];
++        if (!present[i]) {
++            mfAge[i] = 0;
++            mfDouble[i] = false;
++            mfWideSeen[i] = false;
++        } else {
++            const int z = report->objs[i].z;
++            if (mfAge[i] < 255)
++                mfAge[i]++;
++            // Double only if clearly bigger than a normal finger AND than the other finger now
++            // down (a finger pressed harder during a scroll is not), and only when it lands or
++            // after three separate fingers were seen in this touch (never self-sustaining)
++            // Width is the clearest sign: two merged fingers give a contact 5-7 electrodes wide,
++            // a single finger 1-3 (raw log 2026-11-21). Size alone missed merged contacts.
++            const int w = max(report->objs[i].wx, report->objs[i].wy);
++            const bool wide = w >= MF_WIDE;
++            // Size (Z) is NOT used: a finger that has just landed presses lightly, so the other
++            // one looks "much bigger" and a two-finger scroll became a three-finger drag that
++            // selected text (raw log 2026-11-21 13:09). Merged contacts are always wide.
++            // A merged contact is not wide in every frame (raw log 2026-11-27, v22: wide while it was
++            // still the only contact, 4 electrodes when the third finger came down, so the touch
++            // stayed a two-finger scroll and the window did not move): being wide once while landing
++            // is enough. A single finger was never wider than 2 in any log.
++            if (wide && mfAge[i] <= MF_DOUBLE_LAND_FRAMES)
++                mfWideSeen[i] = true;
++            // (still at least MF_WIDE - 1 then: two fingers held together for a scroll also start as
++            // one wide contact, but split into two normal 1-3 wide ones)
++            if (presentCount == 2 && (wide || (mfWideSeen[i] && w >= MF_WIDE - 1)) &&
++                (mfAge[i] <= MF_DOUBLE_LAND_FRAMES || mfSawThree))
++                mfDouble[i] = true;
++            if (z > mfZMax)
++                mfZMax = z;
++        }
++        if ((int) i == mfPhantomSlot)
++            continue;
++        if (t.isTransducerActive)
++            activeNow++;
++        // fingers that landed in a palm-rejection edge zone are present but not active yet
++        if (present[i] && (t.isTransducerActive || fingerState[i] == RMI_FINGER_STARTED_IN_ZONE)) {
++            presentActive++;
++            if (mfDouble[i] && doubleIdx < 0)
++                doubleIdx = (int) i;
++            else
++                otherIdx = (int) i;
++        }
++    }
++
++    // Learn the size of a normal single finger
++    if (presentActive == 1 && activeNow == 1 && otherIdx >= 0 && !mfDouble[otherIdx] &&
++        max(report->objs[otherIdx].wx, report->objs[otherIdx].wy) < MF_WIDE &&
++        mfAge[otherIdx] > MF_DOUBLE_LAND_FRAMES) {
++        const int z = report->objs[otherIdx].z;
++        // plain running average of normal single fingers (wide contacts are excluded above);
++        // rejecting large values made the reference drift down until every finger looked fat
++        mfZTyp = mfZTyp ? (mfZTyp * 31 + z) / 32 : z;
++    }
++
++    // Keep the virtual finger attached to the same double contact while that one stays double
++    // (both contacts may be fat; switching anchors would make the virtual finger teleport)
++    if (mfPhantomSlot >= 0 && doubleIdx >= 0 && otherIdx >= 0 && mfPhantomAnchor != doubleIdx &&
++        mfPhantomAnchor == otherIdx && mfDouble[otherIdx]) {
++        otherIdx = doubleIdx;
++        doubleIdx = mfPhantomAnchor;
++    }
++    const bool wantPhantom = activeNow <= 2 && presentActive == 2 && doubleIdx >= 0 && otherIdx >= 0;
++    if (wantPhantom) {
++        // a double contact plus another finger is a three-finger gesture: like the stock code does
++        // for 3+ fingers, let fingers that started in an edge zone take part
++        const int both[2] = {doubleIdx, otherIdx};
++        for (int i : both) {
++            auto &t = inputEvent.transducers[i];
++            if (!t.isTransducerActive && fingerState[i] == RMI_FINGER_STARTED_IN_ZONE) {
++                fingerState[i] = RMI_FINGER_VALID;
++                t.isTransducerActive = true;
++                if (t.fingerType == kMT2FingerTypeUndefined)
++                    t.fingerType = getFingerType();
++            }
++        }
++    }
++    if (mfPhantomSlot >= 0 && (!wantPhantom || mfPhantomSlot >= (int) maxIdx || present[mfPhantomSlot] ||
++                               mfPhantomAnchor != doubleIdx)) {
++        // End the virtual finger (a real one took over, or the double contact split or lifted)
++        if (mfPhantomSlot < (int) maxIdx && !present[mfPhantomSlot]) {
++            auto &p = inputEvent.transducers[mfPhantomSlot];
++            if (multi && presentActive == 1 && !wantPhantom && mfWasActive[mfPhantomSlot]) {
++                // All fingers merged into one blob (raw log 2026-11-27 15.47 s): the virtual finger
++                // stays as a held finger moving with the hand, like a vanished real one, so macOS
++                // keeps seeing three fingers
++                const int hx = (int) p.currentCoordinates.x + refDx, hy = (int) p.currentCoordinates.y + refDy;
++                fingerState[mfPhantomSlot] = RMI_FINGER_VALID;
++                p.isTransducerActive = true;
++                p.timestamp = report->timestamp;
++                p.previousCoordinates = p.currentCoordinates;
++                p.currentCoordinates.x = mfClamp(hx, data.maxX);
++                p.currentCoordinates.y = mfClamp(hy, data.maxY);
++                MT2FingerType type = mfLastType[mfPhantomSlot];
++                if (type != kMT2FingerTypeUndefined && type != kMT2FingerTypePalm && freeFingerTypes[type]) {
++                    freeFingerTypes[type] = false;
++                    p.fingerType = type;
++                } else if (p.fingerType == kMT2FingerTypeUndefined) {
++                    p.fingerType = getFingerType();
++                }
++                mfHoldFrames[mfPhantomSlot] = 1;
++                mfHolds++;
++            } else {
++                p.isTransducerActive = false;
++                freeFingerTypes[p.fingerType] = true;
++                p.fingerType = kMT2FingerTypeUndefined;
++            }
++        }
++        mfPhantomSlot = -1;
++    }
++    if (wantPhantom && mfPhantomSlot < 0) {
++        for (size_t j = 0; j < maxIdx; j++) {
++            // never reuse a slot that a real finger used in the last frame: macOS tracks fingers
++            // by slot, so it would see that finger jump to the virtual position
++            if (!present[j] && !inputEvent.transducers[j].isTransducerActive && !mfWasActive[j]) {
++                mfPhantomSlot = (int) j;
++                mfPhantomAnchor = doubleIdx;
++                // on the side of the double contact away from the other finger
++                mfPhantomDX = rawX[doubleIdx] >= rawX[otherIdx] ? MF_PHANTOM_DIST : -MF_PHANTOM_DIST;
++                // ... unless there is no room on that side of the pad
++                const int px = (int) inputEvent.transducers[doubleIdx].currentCoordinates.x;
++                if (px + mfPhantomDX > data.maxX || px + mfPhantomDX < 0)
++                    mfPhantomDX = -mfPhantomDX;
++                mfPhantomFirst = true;
++                break;
++            }
++        }
++    }
++    if (wantPhantom && mfPhantomSlot >= 0) {
++        auto &p = inputEvent.transducers[mfPhantomSlot];
++        TouchCoordinates c = inputEvent.transducers[doubleIdx].currentCoordinates;
++        c.x = mfClamp((int) c.x + mfPhantomDX, data.maxX);
++        p.previousCoordinates = mfPhantomFirst ? c : p.currentCoordinates;
++        p.currentCoordinates = c;
++        p.timestamp = report->timestamp;
++        p.isTransducerActive = true;
++        p.secondaryId = mfPhantomSlot;
++        if (p.fingerType == kMT2FingerTypeUndefined)
++            p.fingerType = getFingerType();
++        // valid, so that it can be held like a real finger when the contacts merge (see above)
++        fingerState[mfPhantomSlot] = RMI_FINGER_VALID;
++        mfHoldFrames[mfPhantomSlot] = 0;
++        mfPhantomFirst = false;
++        mfPhantoms++;
++    }
++
++    /*
++     * A held or virtual finger must never add to a real one: when the sensor re-reports a finger
++     * on a new slot while its old slot is still being held, the count briefly becomes 4, which
++     * macOS takes as a different gesture and the three-finger drag stops. Drop the stand-ins
++     * (virtual first, then the held finger closest to the newcomer) until the real count rules.
++     */
++    {
++        int realNew = -1, standIns = 0, total = 0;
++        for (size_t i = 0; i < maxIdx; i++) {
++            if (!inputEvent.transducers[i].isTransducerActive)
++                continue;
++            total++;
++            if (!present[i])
++                standIns++;
++            else if (!mfWasActive[i])
++                realNew = (int) i;
++        }
++        while (total > 3 && standIns > 0) {
++            int drop = -1;
++            if (mfPhantomSlot >= 0 && mfPhantomSlot < (int) maxIdx &&
++                inputEvent.transducers[mfPhantomSlot].isTransducerActive && !present[mfPhantomSlot]) {
++                drop = mfPhantomSlot;
++                mfPhantomSlot = -1;
++            } else {
++                int bestD = 1 << 30;
++                for (size_t i = 0; i < maxIdx; i++) {
++                    auto &t = inputEvent.transducers[i];
++                    if (!t.isTransducerActive || present[i])
++                        continue;
++                    int d = realNew < 0 ? 0 :
++                        abs((int) t.currentCoordinates.x - rawX[realNew]) + abs((int) t.currentCoordinates.y - rawY[realNew]);
++                    if (d < bestD) {
++                        bestD = d;
++                        drop = (int) i;
++                    }
++                }
++            }
++            if (drop < 0)
++                break;
++            auto &t = inputEvent.transducers[drop];
++            t.isTransducerActive = false;
++            fingerState[drop] = RMI_FINGER_LIFTED;
++            freeFingerTypes[t.fingerType] = true;
++            t.fingerType = kMT2FingerTypeUndefined;
++            mfHoldFrames[drop] = 0;
++            total--;
++            standIns--;
++            mfDropped++;
++        }
++    }
++
++    /*
++     * Light smoothing while 3+ fingers are down: each reported position moves MF_SMOOTH/16 of the
++     * way to the new one (exponential average). Removes the 0.5-2 mm frame-to-frame jitter of this
++     * sensor during a three-finger drag at the cost of ~10 ms lag. One- and two-finger use
++     * (pointer, scroll) is not smoothed.
++     */
++    for (size_t i = 0; i < maxIdx; i++) {
++        auto &t = inputEvent.transducers[i];
++        if (!t.isTransducerActive) {
++            mfHasOut[i] = false;
++            continue;
++        }
++        if (multi && mfWasActive[i] && mfHasOut[i]) {
++            t.currentCoordinates.x = mfClamp(mfOutX[i] + ((int) t.currentCoordinates.x - mfOutX[i]) * MF_SMOOTH / 16, data.maxX);
++            t.currentCoordinates.y = mfClamp(mfOutY[i] + ((int) t.currentCoordinates.y - mfOutY[i]) * MF_SMOOTH / 16, data.maxY);
++        }
++        if ((multi || mfSessionWide) && mfWasActive[i] && mfHasOut[i]) {
++            // Step limit: what is left of a merge jump after the absorber and the smoothing (raw log
++            // 2026-11-27: single 7-11 mm frames, often while the sensor reported only 1-2 blobs for
++            // three fingers) reached macOS as a >1 m/s flick and, with pointer acceleration, threw the
++            // window across the screen. The target stays the real position, so the output catches
++            // up over the next frames (no distance is lost); the direction is kept.
++            int dx = (int) t.currentCoordinates.x - mfOutX[i], dy = (int) t.currentCoordinates.y - mfOutY[i];
++            int m = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
++            if (m > MF_MAX_STEP) {
++                t.currentCoordinates.x = mfClamp(mfOutX[i] + dx * MF_MAX_STEP / m, data.maxX);
++                t.currentCoordinates.y = mfClamp(mfOutY[i] + dy * MF_MAX_STEP / m, data.maxY);
++                mfStepLimited++;
++            }
++        }
++        mfOutX[i] = t.currentCoordinates.x;
++        mfOutY[i] = t.currentCoordinates.y;
++        mfHasOut[i] = true;
++    }
++
++    rigidHand(maxIdx, report, rawX, rawY, present, multi);
++
++    int active = 0;
++    for (size_t i = 0; i < MAX_FINGERS; i++) {
++        if (i >= maxIdx) {
++            mfWasActive[i] = false;
++            continue;
++        }
++        auto &t = inputEvent.transducers[i];
++        mfWasActive[i] = t.isTransducerActive;
++        mfLastType[i] = t.fingerType;
++        if (t.isTransducerActive)
++            active++;
++        else
++            mfHoldFrames[i] = mfOffX[i] = mfOffY[i] = 0;
++        if (present[i]) {
++            mfLastRawX[i] = rawX[i];
++            mfLastRawY[i] = rawY[i];
++            mfLastZ[i] = report->objs[i].z;
++        } else if ((int) i == mfPhantomSlot) {
++            // a real finger landing in this slot continues smoothly from the virtual one
++            mfLastRawX[i] = t.currentCoordinates.x;
++            mfLastRawY[i] = t.currentCoordinates.y;
++        }
++    }
++    mfPrevActive = active;
++
++    // Counters for ioreg, updated only when the hand is lifted
++    if (active == 0 && mfHolds + mfJumps + mfPhantoms + mfZInvalid + mfDropped + mfLandingFrames + mfStepLimited + mfRigidFrames != mfPublished) {
++        setProperty("L450 Rigid hand frames", mfRigidFrames, 32);
++        setProperty("L450 MultiFinger Holds", mfHolds, 32);
++        setProperty("L450 MultiFinger Jumps", mfJumps, 32);
++        setProperty("L450 MultiFinger Phantoms", mfPhantoms, 32);
++        setProperty("L450 Finger Z typical", mfZTyp, 32);
++        setProperty("L450 Finger Z max", mfZMax, 32);
++        setProperty("L450 Finger Z invalidated", mfZInvalid, 32);
++        setProperty("L450 MultiFinger StandIns dropped", mfDropped, 32);
++        setProperty("L450 Landing frames absorbed", mfLandingFrames, 32);
++        setProperty("L450 MultiFinger Steps limited", mfStepLimited, 32);
++        mfPublished = mfHolds + mfJumps + mfPhantoms + mfZInvalid + mfDropped + mfLandingFrames + mfStepLimited + mfRigidFrames;
++    }
++}
++
++/**
++ * L450 rigid hand mode. Once macOS has been sent three fingers, the three reported fingers no
++ * longer follow the sensor's contacts one by one: they move together, by the motion of the hand.
++ * The sensor (18x10 electrodes) reports three fingers as one to three blobs that merge, split and
++ * swap slots several times per second, and every blob centre wanders by several mm while that
++ * happens; following each slot made the dragged window drift sideways and wobble off the path of
++ * the hand (raw log 2026-11-27, v20: 8-10 mm the wrong way within 100 ms).
++ * Hand motion per frame: each contact is paired with the nearest contact of the last frame (slot
++ * numbers are ignored, so swaps do not matter); pairs that changed between single and merged
++ * width, or whose motion differs from the current hand speed by more than MF_JUMP, are merge
++ * artefacts and are left out. The median of the rest (3+), or the one closest to the hand speed
++ * (1-2), is averaged into the hand speed; with none left the hand slows down.
++ * Ends when the hand lifts; four or more contacts (four-finger gestures) leave the mode for the
++ * rest of the touch.
++ */
++void RMITrackpadFunction::rigidHand(size_t maxIdx, RMI2DSensorReport *report, const int *rawX,
++                                    const int *rawY, const bool *present, bool multi)
++{
++    int cN = 0, cX[MAX_FINGERS], cY[MAX_FINGERS];
++    bool cW[MAX_FINGERS];
++    for (size_t i = 0; i < maxIdx; i++) {
++        if (!present[i])
++            continue;
++        cX[cN] = rawX[i];
++        cY[cN] = rawY[i];
++        cW[cN] = max(report->objs[i].wx, report->objs[i].wy) >= MF_WIDE;
++        cN++;
++    }
++
++    // Lift grace (raw log 2026-11-27 62.59 s, v21): in the middle of a drag the sensor can report
++    // no contact at all for one frame. macOS took that as the hand lifting and dropped the window,
++    // and the fingers coming back were a new touch that only moved the pointer. After a real lift
++    // the sensor sends exactly one empty frame and then nothing, so the hand is kept for up to
++    // MF_LIFT_FRAMES empty frames, and a timer lifts it if no report follows within MF_LIFT_MS.
++    bool gap = false;
++    if (cN == 0 && mfRigid && !mfForceLift && mfGapFrames < MF_LIFT_FRAMES) {
++        gap = true;
++        mfGapFrames++;
++        if (mfLiftTimer)
++            mfLiftTimer->setTimeoutMS(MF_LIFT_MS);
++    } else if (cN > 0) {
++        mfGapFrames = 0;
++    }
++
++    if (cN == 0 && !gap) {
++        mfRigid = mfRigidBlocked = false;
++        mfGapFrames = 0;
++    } else if (cN >= 4) {
++        mfRigid = false;
++        mfRigidBlocked = true;
++    }
++
++    if (mfRigid) {
++        // hand motion from the contacts paired with the last frame's
++        int okX[MAX_FINGERS], okY[MAX_FINGERS], nOk = 0;
++        for (int k = 0; k < cN; k++) {
++            int best = -1, bestD = 1 << 30;
++            for (int j = 0; j < mfPrevCN; j++) {
++                const int d = abs(cX[k] - mfPrevCX[j]) + abs(cY[k] - mfPrevCY[j]);
++                if (d < bestD) {
++                    bestD = d;
++                    best = j;
++                }
++            }
++            if (best < 0 || cW[k] != mfPrevCW[best])
++                continue;
++            const int dx = (cX[k] - mfPrevCX[best]) * 16, dy = (cY[k] - mfPrevCY[best]) * 16;
++            if (abs(dx - mfHandVX) > MF_JUMP * 16 || abs(dy - mfHandVY) > MF_JUMP * 16)
++                continue;
++            okX[nOk] = dx;
++            okY[nOk] = dy;
++            nOk++;
++        }
++        int dX = 0, dY = 0;
++        if (nOk >= 3) {
++            for (int a = 1; a < nOk; a++)
++                for (int b = a; b > 0 && okX[b - 1] > okX[b]; b--) { int t = okX[b]; okX[b] = okX[b - 1]; okX[b - 1] = t; }
++            for (int a = 1; a < nOk; a++)
++                for (int b = a; b > 0 && okY[b - 1] > okY[b]; b--) { int t = okY[b]; okY[b] = okY[b - 1]; okY[b - 1] = t; }
++            dX = okX[nOk / 2];
++            dY = okY[nOk / 2];
++        } else if (nOk) {
++            int bestD = 1 << 30;
++            for (int k = 0; k < nOk; k++) {
++                const int d = abs(okX[k] - mfHandVX) + abs(okY[k] - mfHandVY);
++                if (d < bestD) {
++                    bestD = d;
++                    dX = okX[k];
++                    dY = okY[k];
++                }
++            }
++        }
++        if (nOk) {
++            mfHandVX = (mfHandVX + dX) / 2;
++            mfHandVY = (mfHandVY + dY) / 2;
++        } else {
++            mfHandVX = mfHandVX * 3 / 4;
++            mfHandVY = mfHandVY * 3 / 4;
++        }
++
++        // only the hand's fingers are reported; first free the types of any others
++        for (size_t i = 0; i < maxIdx; i++) {
++            auto &t = inputEvent.transducers[i];
++            if (mfRigidSlot[i] || !t.isTransducerActive)
++                continue;
++            t.isTransducerActive = false;
++            if (t.fingerType != kMT2FingerTypeUndefined)
++                freeFingerTypes[t.fingerType] = true;
++            t.fingerType = kMT2FingerTypeUndefined;
++        }
++        for (size_t i = 0; i < maxIdx; i++) {
++            if (!mfRigidSlot[i])
++                continue;
++            auto &t = inputEvent.transducers[i];
++            TouchCoordinates c = t.currentCoordinates;
++            c.x = mfRigX[i] / 16;
++            c.y = mfRigY[i] / 16;
++            t.previousCoordinates = c;
++            mfRigX[i] = mfClamp(mfRigX[i] + mfHandVX, data.maxX * 16);
++            mfRigY[i] = mfClamp(mfRigY[i] + mfHandVY, data.maxY * 16);
++            c.x = mfRigX[i] / 16;
++            c.y = mfRigY[i] / 16;
++            t.currentCoordinates = c;
++            t.isTransducerActive = true;
++            t.timestamp = report->timestamp;
++            fingerState[i] = RMI_FINGER_VALID;
++            mfHoldFrames[i] = 0;
++            if (t.fingerType != mfRigidType[i]) {
++                if (t.fingerType != kMT2FingerTypeUndefined)
++                    freeFingerTypes[t.fingerType] = true;
++                if (freeFingerTypes[mfRigidType[i]]) {
++                    freeFingerTypes[mfRigidType[i]] = false;
++                    t.fingerType = mfRigidType[i];
++                } else {
++                    t.fingerType = getFingerType();
++                }
++            }
++            mfOutX[i] = c.x;
++            mfOutY[i] = c.y;
++            mfHasOut[i] = true;
++        }
++        mfRigidFrames++;
++    } else if (!mfRigidBlocked && cN > 0 && multi) {
++        int n = 0;
++        for (size_t i = 0; i < maxIdx; i++)
++            if (inputEvent.transducers[i].isTransducerActive)
++                n++;
++        if (n == 3) {
++            for (size_t i = 0; i < MAX_FINGERS; i++) {
++                const auto &t = inputEvent.transducers[i];
++                mfRigidSlot[i] = i < maxIdx && t.isTransducerActive;
++                if (mfRigidSlot[i]) {
++                    mfRigX[i] = (int) t.currentCoordinates.x * 16;
++                    mfRigY[i] = (int) t.currentCoordinates.y * 16;
++                    mfRigidType[i] = t.fingerType;
++                }
++            }
++            mfHandVX = mfHandVY = 0;
++            mfRigid = true;
++        }
++    }
++    if (!mfRigid)
++        for (size_t i = 0; i < MAX_FINGERS; i++)
++            mfRigidSlot[i] = false;
++
++    if (gap)
++        return;     // keep the contacts from before the gap for pairing
++    mfPrevCN = cN;
++    for (int k = 0; k < cN; k++) {
++        mfPrevCX[k] = cX[k];
++        mfPrevCY[k] = cY[k];
++        mfPrevCW[k] = cW[k];
++    }
++}
++
++/**
++ * L450 raw log: ring of the last MF_RAW_FRAMES reports (sensor objects as reported by F11 and the
++ * coordinates sent to macOS after the stabiliser), published as ioreg property "L450 RawLog"
++ * (OSData, oldest frame first) when the hand is lifted. Frame layout (MF_RAW_FRAME_SIZE bytes):
++ *   u32 time_ms, u8 slots, u8 active_count, then per slot (MF_RAW_SLOTS):
++ *   u8 type, u16 x, u16 y, u8 z, u8 wx<<4|wy, u16 outX, u16 outY, u8 active   (little endian)
++ */
++void RMITrackpadFunction::recordRawFrame(size_t maxIdx, RMI2DSensorReport *report)
++{
++    if (!mfRaw) {
++        mfRaw = (UInt8 *) IOMallocZero(MF_RAW_FRAMES * MF_RAW_FRAME_SIZE);
++        if (!mfRaw)
++            return;
++    }
++    UInt8 *f = mfRaw + mfRawHead * MF_RAW_FRAME_SIZE;
++    memset(f, 0, MF_RAW_FRAME_SIZE);
++    uint64_t ns;
++    absolutetime_to_nanoseconds(report->timestamp, &ns);
++    uint32_t ms = (uint32_t) (ns / 1000000ULL);
++    memcpy(f, &ms, 4);
++    f[4] = (UInt8) (maxIdx > MF_RAW_SLOTS ? MF_RAW_SLOTS : maxIdx);
++    int active = 0;
++    UInt8 *p = f + 6;
++    for (size_t i = 0; i < MF_RAW_SLOTS && i < maxIdx; i++, p += 13) {
++        const rmi_2d_sensor_abs_object &o = report->objs[i];
++        const auto &t = inputEvent.transducers[i];
++        p[0] = (UInt8) o.type;
++        memcpy(p + 1, &o.x, 2);
++        memcpy(p + 3, &o.y, 2);
++        p[5] = o.z;
++        p[6] = (UInt8) (((o.wx & 0xF) << 4) | (o.wy & 0xF));
++        UInt16 ox = (UInt16) t.currentCoordinates.x, oy = (UInt16) t.currentCoordinates.y;
++        memcpy(p + 7, &ox, 2);
++        memcpy(p + 9, &oy, 2);
++        p[11] = t.isTransducerActive ? 1 : 0;
++        if (t.isTransducerActive)
++            active++;
++    }
++    f[5] = (UInt8) active;
++    mfRawHead = (mfRawHead + 1) % MF_RAW_FRAMES;
++    if (mfRawCount < MF_RAW_FRAMES)
++        mfRawCount++;
++    mfRawNew++;
++
++    if (active == 0 && mfRawNew >= 1) {
++        OSData *d = OSData::withCapacity(mfRawCount * MF_RAW_FRAME_SIZE);
++        if (d) {
++            uint32_t start = (mfRawHead + MF_RAW_FRAMES - mfRawCount) % MF_RAW_FRAMES;
++            for (uint32_t k = 0; k < mfRawCount; k++)
++                d->appendBytes(mfRaw + ((start + k) % MF_RAW_FRAMES) * MF_RAW_FRAME_SIZE, MF_RAW_FRAME_SIZE);
++            setProperty("L450 RawLog", d);
++            d->release();
++        }
++        mfRawNew = 0;
++    }
++}
++
+ // Take the most obvious lowest fingers - otherwise take finger with greatest area
+ void RMITrackpadFunction::setThumbFingerType(size_t maxIdx, RMI2DSensorReport *report)
+ {
+diff --git a/VoodooRMI/Functions/Input/RMITrackpadFunction.hpp b/VoodooRMI/Functions/Input/RMITrackpadFunction.hpp
+index 6523103..d7734ac 100644
+--- a/VoodooRMI/Functions/Input/RMITrackpadFunction.hpp
++++ b/VoodooRMI/Functions/Input/RMITrackpadFunction.hpp
+@@ -12,6 +12,8 @@
+ 
+ #include "RMIFunction.hpp"
+ #include <IOKit/IOService.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOLocks.h>
+ #include <LinuxCompat.h>
+ #include <RMIConfiguration.hpp>
+ #include "VoodooInputMultitouch/VoodooInputMessages.h"
+@@ -77,6 +79,7 @@ class RMITrackpadFunction : public RMIFunction {
+     OSDeclareDefaultStructors(RMITrackpadFunction)
+ public:
+     bool start(IOService *provider) override;
++    void stop(IOService *provider) override;
+     IOReturn message(UInt32 type, IOService *provider, void *argument = 0) override;
+     
+     const Rmi2DSensorData &getData() const;
+@@ -99,6 +102,56 @@ private:
+     
+     uint64_t lastKeyboardTS {0}, lastTrackpointTS {0};
+ 
++    // L450: multi-finger stabiliser (low-resolution sensors merge adjacent fingers into one blob
++    // for a few frames; the finger count flickers and positions jump, which breaks 3-finger drag)
++    bool mfWasActive[MAX_FINGERS] {};
++    UInt8 mfHoldFrames[MAX_FINGERS] {};
++    finger_state mfPrevState[MAX_FINGERS] {};
++    MT2FingerType mfLastType[MAX_FINGERS] {};
++    int mfLastRawX[MAX_FINGERS] {}, mfLastRawY[MAX_FINGERS] {};
++    int mfOffX[MAX_FINGERS] {}, mfOffY[MAX_FINGERS] {};
++    UInt8 mfLastZ[MAX_FINGERS] {};
++    int mfPrevActive {0}, mfHandDx {0}, mfHandDy {0};
++    int mfOutX[MAX_FINGERS] {}, mfOutY[MAX_FINGERS] {};
++    bool mfHasOut[MAX_FINGERS] {};
++    uint32_t mfHolds {0}, mfJumps {0}, mfPublished {0};
++    UInt8 mfAge[MAX_FINGERS] {};
++    bool mfDouble[MAX_FINGERS] {};
++    bool mfWideSeen[MAX_FINGERS] {};   // contact was wide (two merged fingers) while landing
++    int mfZTyp {0}, mfZMax {0};
++    int mfPhantomSlot {-1}, mfPhantomDX {0}, mfPhantomAnchor {-1};
++    bool mfPhantomFirst {false}, mfSawThree {false}, mfSessionMulti {false};
++    bool mfSessionWide {false};   // wide + normal contact seen in this touch (gets the step limit only)
++    uint32_t mfPhantoms {0}, mfZInvalid {0}, mfDropped {0}, mfLandingFrames {0}, mfStepLimited {0};
++    UInt8 mfSessionFrames {0};
++    // rigid hand mode (see stabiliseMultiFinger)
++    bool mfRigid {false}, mfRigidBlocked {false};
++    bool mfRigidSlot[MAX_FINGERS] {};
++    MT2FingerType mfRigidType[MAX_FINGERS] {};
++    int mfRigX[MAX_FINGERS] {}, mfRigY[MAX_FINGERS] {};   // 1/16 sensor units
++    int mfHandVX {0}, mfHandVY {0};                       // 1/16 sensor units per frame
++    int mfPrevCN {0}, mfPrevCX[MAX_FINGERS] {}, mfPrevCY[MAX_FINGERS] {};
++    bool mfPrevCW[MAX_FINGERS] {};
++    uint32_t mfRigidFrames {0};
++    // lift grace: one empty frame in the middle of a drag must not end it (see rigidHand)
++    UInt8 mfGapFrames {0};
++    bool mfForceLift {false};
++    uint64_t mfLastReportNs {0};
++    IOLock *mfLock {nullptr};
++    IOWorkLoop *mfWorkLoop {nullptr};
++    IOTimerEventSource *mfLiftTimer {nullptr};
++    void liftTimeout(OSObject *owner, IOTimerEventSource *timer);
++    void handleReportLocked(RMI2DSensorReport *report);
++    void rigidHand(size_t maxIdx, RMI2DSensorReport *report, const int *rawX, const int *rawY,
++                   const bool *present, bool multi);
++    void stabiliseMultiFinger(size_t maxIdx, RMI2DSensorReport *report);
++#define MF_RAW_FRAMES 1024
++#define MF_RAW_SLOTS 5
++#define MF_RAW_FRAME_SIZE (6 + 13 * MF_RAW_SLOTS)
++    UInt8 *mfRaw {nullptr};
++    uint32_t mfRawHead {0}, mfRawCount {0}, mfRawNew {0};
++    void recordRawFrame(size_t maxIdx, RMI2DSensorReport *report);
++
+     MT2FingerType getFingerType();
+     size_t checkInZone(VoodooInputTransducer &obj);
+     void setThumbFingerType(size_t fingers, RMI2DSensorReport *report);

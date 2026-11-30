@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>ThinkPad L450 Post-Install</title>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <options customize="always" require-scripts="false" hostArchitectures="x86_64"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <installation-check script="checkMac()"/>
+    <script><![CDATA[
+function has(cls) {
+    var r = system.ioregistry.matchingClass(cls);
+    return r != null && r.length > 0;
+}
+function checkMac() {
+    if (!has('L450MuteLED') && !has('ALC292ComboJackCodec')) {
+        my.result.type = 'Warning';
+        my.result.title = 'This does not look like a ThinkPad L450 with the L450 EFI';
+        my.result.message = 'These components are made for a ThinkPad L450 booted with the L450 OpenCore EFI (L450MuteLED.kext / ALC292ComboJack.kext were not found). You can continue, but they may do nothing on this Mac.';
+        return false;
+    }
+    return true;
+}
+function intelBT() { return has('IntelBluetoothFirmware'); }
+function exists(p) { return system.files.fileExistsAtPath(p); }
+// already installed -> pre-selected, so it is updated (the agent is always pre-selected)
+function btwatchInstalled() { return exists('/Library/LaunchDaemons/local.l450.btwatch.plist'); }
+function oclpguardInstalled() { return exists('/Library/LaunchDaemons/com.l450.oclp-guard.plist'); }
+function oclp() { return system.files.fileExistsAtPath('/Library/Application Support/Dortania/OpenCore-Patcher.app'); }
+    ]]></script>
+
+    <choices-outline>
+        <line choice="core"/>
+        <line choice="agent"/>
+        <line choice="btwatch"/>
+        <line choice="oclpguard"/>
+    </choices-outline>
+
+    <choice id="core" visible="false" title="L450 support files">
+        <pkg-ref id="com.l450.pkg.core"/>
+    </choice>
+    <choice id="agent" title="AGENT_TITLE"
+        description="AGENT_DESCRIPTION">
+        <pkg-ref id="com.l450.pkg.agent"/>
+    </choice>
+    <choice id="btwatch" title="BTWATCH_TITLE"
+        start_selected="intelBT() || btwatchInstalled()" enabled="intelBT() || btwatchInstalled()"
+        description="BTWATCH_DESCRIPTION">
+        <pkg-ref id="com.l450.pkg.btwatch"/>
+    </choice>
+    <choice id="oclpguard" title="OCLPGUARD_TITLE"
+        start_selected="oclpguardInstalled()" enabled="oclp() || oclpguardInstalled()"
+        description="OCLPGUARD_DESCRIPTION">
+        <pkg-ref id="com.l450.pkg.oclpguard"/>
+    </choice>
+
+    <pkg-ref id="com.l450.pkg.core" version="1.0">core.pkg</pkg-ref>
+    <pkg-ref id="com.l450.pkg.agent" version="1.0">agent.pkg</pkg-ref>
+    <pkg-ref id="com.l450.pkg.btwatch" version="1.0">btwatch.pkg</pkg-ref>
+    <pkg-ref id="com.l450.pkg.oclpguard" version="1.0">oclpguard.pkg</pkg-ref>
+</installer-gui-script>

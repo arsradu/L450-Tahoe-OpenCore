@@ -1,0 +1,8 @@
+#!/bin/bash
+# runs once now (acts after 90 s, asks before any restart) and then at every boot
+. "$(dirname "$0")/common.sh"
+P=/Library/LaunchDaemons/com.l450.oclp-guard.plist
+install -o root -g wheel -m 644 "$L450/launchd/com.l450.oclp-guard.plist" "$P"
+/bin/bash "$L450/oclp-guard.sh" --dry-run >> /Library/Logs/L450-oclp-guard.log 2>&1
+launchctl bootstrap system "$P" && echo "oclp-guard started"
+exit 0

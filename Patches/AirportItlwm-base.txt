@@ -1,0 +1,1 @@
+itlwm/AirportItlwm base: OpenIntelWireless/itlwm master, commit 53c51c2 (Sun Jun 9 2024, "bump version to 2.4.0"), Xcode target AirportItlwm-Ventura (IO80211FamilyLegacy, for OCLP Modern Wireless)

@@ -1,0 +1,5 @@
+#!/bin/bash
+. "$(dirname "$0")/common.sh"
+remove_old_user_agent
+u=$(console_user); [ -n "$u" ] && launchctl bootout "gui/$(id -u "$u")/local.l450.agent" 2>/dev/null
+exit 0

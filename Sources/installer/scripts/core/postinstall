@@ -1,0 +1,5 @@
+#!/bin/bash
+# core: uninstall.sh + removal of the components the zip releases installed by hand
+. "$(dirname "$0")/common.sh"
+remove_old_audio_daemon
+exit 0

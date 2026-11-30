@@ -1,0 +1,14 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font:13px -apple-system,sans-serif;line-height:1.45}code{font-size:12px}</style></head><body>
+<h3>ThinkPad L450 post-install</h3>
+<p>Installs the macOS parts of the L450 OpenCore setup. The EFI (kexts, config.plist) is not touched.
+Click <b>Customize</b> to see each component with a description and choose what to install:</p>
+<ul>
+<li><b>l450-agent</b> (recommended): mute LED, headphone anti-pop, automatic input switch, Bluetooth audio guard.</li>
+<li><b>Bluetooth watchdog</b>: only with the Intel Bluetooth driver.</li>
+<li><b>OCLP guard</b> (optional, off by default): re-applies the OCLP root patches after macOS updates and restarts the Mac to do so.</li>
+</ul>
+<p>Older hand-installed versions (per-user <code>l450-muteled</code>, the <code>l450-codec</code> audio daemon, now replaced by
+ALC292ComboJack.kext) are removed; their files go to the Trash.</p>
+<p>To remove everything later: open <b>L450-Uninstall.pkg</b>, or run<br>
+<code>sudo bash "/Library/Application Support/L450/uninstall.sh"</code></p>
+</body></html>

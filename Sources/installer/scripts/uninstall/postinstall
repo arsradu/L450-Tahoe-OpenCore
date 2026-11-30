@@ -1,0 +1,4 @@
+#!/bin/bash
+# L450-Uninstall.pkg: no payload, just runs uninstall.sh
+/bin/bash "$(dirname "$0")/uninstall.sh"
+exit 0

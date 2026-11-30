@@ -1,0 +1,3 @@
+#!/bin/bash
+launchctl bootout system/com.l450.oclp-guard 2>/dev/null
+exit 0

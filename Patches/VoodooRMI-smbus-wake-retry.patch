@@ -1,0 +1,158 @@
+diff --git a/VoodooRMI/Transports/SMBus/RMISMBus.cpp b/VoodooRMI/Transports/SMBus/RMISMBus.cpp
+index 6e3f984..f1a09c8 100644
+--- a/VoodooRMI/Transports/SMBus/RMISMBus.cpp
++++ b/VoodooRMI/Transports/SMBus/RMISMBus.cpp
+@@ -64,6 +64,9 @@ bool RMISMBus::start(IOService *provider)
+         registerPowerDriver(this, RMIPowerStates, 2);
+     }
+     
++    wake_check = thread_call_allocate(&RMISMBus::wakeCheckEntry, this);
++    publishWakeStats();
++
+     setProperty(RMIBusSupported, kOSBooleanTrue);
+     registerService(kIOServiceAsynchronous);
+     return true;
+@@ -95,6 +98,13 @@ bool RMISMBus::rmiStart()
+ 
+ void RMISMBus::stop(IOService *provider)
+ {
++    if (wake_check) {
++        // (thread_call_cancel_wait is not exported to kexts)
++        thread_call_cancel(wake_check);
++        while (!thread_call_free(wake_check))
++            IOSleep(10);
++        wake_check = nullptr;
++    }
+     PMstop();
+     super::stop(provider);
+ }
+@@ -268,33 +278,88 @@ IOReturn RMISMBus::message(UInt32 type, IOService *provider, void *argument) {
+     
+     switch (type) {
+         case kIOMessageVoodooSMBusHostNotify:
+-            handleAttention(mach_absolute_time(), nullptr, 0);
++            last_notify = mach_absolute_time();
++            handleAttention(last_notify, nullptr, 0);
+             return kIOReturnSuccess;
+         default:
+             return IOService::message(type, provider, argument);
+     }
+ };
+ 
++// L450: reset (back to SMBus mode) + resume (reconfigure, enable IRQs), retried.
++// Returns the number of attempts used (>= 1) on success, negative on failure.
++int RMISMBus::wakeReinit(int attempts, UInt32 delay_ms) {
++    int retval = -1;
++    for (int i = 1; i <= attempts; i++) {
++        retval = reset();
++        if (retval >= 0) {
++            retval = messageClient(kIOMessageRMI4Resume, bus);
++            if (retval == 0)
++                return i;
++        }
++        wake_last_err = retval;
++        IOLogError("Wake reinit attempt %d failed (%d)", i, retval);
++        if (i < attempts)
++            IOSleep(delay_ms);
++    }
++    return retval < 0 ? retval : -1;
++}
++
++void RMISMBus::publishWakeStats() {
++    OSDictionary *d = OSDictionary::withCapacity(6);
++    if (!d) return;
++    const struct { const char *k; UInt64 v; } items[] = {
++        {"Wakes", wake_count}, {"Retries", wake_retries}, {"Failures", wake_fail},
++        {"Re-arms after wake", wake_rearm}, {"Wake checks", wake_check_runs},
++        {"Last error", (UInt64)(UInt32)wake_last_err},
++    };
++    for (auto &it : items) {
++        OSNumber *n = OSNumber::withNumber(it.v, 32);
++        if (n) { d->setObject(it.k, n); n->release(); }
++    }
++    setProperty("L450 Wake", d);
++    d->release();
++}
++
++// Runs ~3 s after wake. If the touchpad has sent nothing since wake (dead, or simply not touched),
++// redo reset + resume: harmless when it already works, revives it when the wake-time init was lost.
++void RMISMBus::wakeCheckEntry(thread_call_param_t p0, thread_call_param_t) {
++    RMISMBus *me = static_cast<RMISMBus *>(p0);
++    if (!me->bus) return;
++    me->wake_check_runs++;
++    if (me->last_notify <= me->wake_time) {
++        int r = me->wakeReinit(3, 300);
++        if (r > 0) me->wake_rearm++;
++        else me->wake_fail++;
++    }
++    me->publishWakeStats();
++}
++
+ IOReturn RMISMBus::setPowerState(unsigned long whichState, IOService* whatDevice) {
+     if (whatDevice != this)
+         return kIOPMAckImplied;
+     
+     if (whichState == RMI_POWER_OFF) {
++        if (wake_check) thread_call_cancel(wake_check);
+         messageClient(kIOMessageRMI4Sleep, bus);
+     } else {
+-        // Put trackpad in SMBus mode again
+-        int retval = reset();
+-        if (retval < 0) {
+-            IOLogError("Failed to reset trackpad!");
+-            return kIOPMAckImplied;
++        wake_count++;
++        wake_time = mach_absolute_time();
++        // Put trackpad in SMBus mode again, reconfigure and enable it (retried)
++        int r = wakeReinit(5, 200);
++        if (r < 0) {
++            wake_fail++;
++            IOLogError("Failed to reset/resume trackpad at wake!");
++        } else if (r > 1) {
++            wake_retries += r - 1;
+         }
+-        
+-        // Reconfigure and enable trackpad again
+-        retval = messageClient(kIOMessageRMI4Resume, bus);
+-        if (retval < 0) {
+-            IOLogError("Failed to resume trackpad!");
+-            return kIOPMAckImplied;
++        // Second chance a few seconds later, once everything else has woken up
++        if (wake_check) {
++            UInt64 deadline;
++            clock_interval_to_deadline(3000, kMillisecondScale, &deadline);
++            thread_call_enter_delayed(wake_check, deadline);
+         }
++        publishWakeStats();
+     }
+ 
+     return kIOPMAckImplied;
+diff --git a/VoodooRMI/Transports/SMBus/RMISMBus.hpp b/VoodooRMI/Transports/SMBus/RMISMBus.hpp
+index 6fc3b25..0007b09 100644
+--- a/VoodooRMI/Transports/SMBus/RMISMBus.hpp
++++ b/VoodooRMI/Transports/SMBus/RMISMBus.hpp
+@@ -12,6 +12,7 @@
+ 
+ #include "RMITransport.hpp"
+ #include "VoodooSMBusDeviceNub.hpp"
++#include <kern/thread_call.h>
+ 
+ #define I2C_CLIENT_HOST_NOTIFY          0x40    /* We want to use I2C host notify */
+ #define SMB_PROTOCOL_VERSION_ADDRESS    0xfd
+@@ -52,6 +53,16 @@ private:
+     UInt8 table_index {0};
+     
+     bool rmiStart();
++    // L450: wake robustness. A single reset+resume at wake could fail (SMBus controller and the
++    // PS/2 parent wake on separate branches), leaving the touchpad silent until the next sleep.
++    thread_call_t wake_check {nullptr};
++    volatile UInt64 last_notify {0};
++    UInt64 wake_time {0};
++    UInt32 wake_count {0}, wake_retries {0}, wake_fail {0}, wake_rearm {0}, wake_check_runs {0};
++    SInt32 wake_last_err {0};
++    int wakeReinit(int attempts, UInt32 delay_ms);
++    void publishWakeStats();
++    static void wakeCheckEntry(thread_call_param_t p0, thread_call_param_t p1);
+     int rmi_smb_get_version();
+     int rmi_smb_get_command_code(UInt16 rmiaddr, int bytecount,
+                                  bool isread, UInt8 *commandcode);
