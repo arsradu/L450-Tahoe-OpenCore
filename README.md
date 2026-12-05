@@ -23,7 +23,10 @@ The same EFI also boots macOS Sequoia.
 ## Before the first boot
 1. **Generate your own SMBIOS.** `PlatformInfo > Generic` has empty `SystemSerialNumber`, `MLB`,
    `SystemUUID` and `ROM`. Generate them for MacBookPro12,1 (e.g. GenSMBIOS or OCAuxiliaryTools).
-   Never reuse someone else's. `UpdateSMBIOSMode` is `Create` (one SMBIOS table only).
+   Never reuse someone else's. `UpdateSMBIOSMode` is `Custom` (with `Kernel > Quirks >
+   CustomSMBIOSGuid`): only macOS sees the Mac SMBIOS, other systems keep the original Lenovo one.
+   Keep it that way if you dual-boot Windows: with `Create`, Windows also sees a MacBook Pro and the
+   Intel Wi-Fi driver fails to start the card (Device Manager: Code 10).
 2. `USBMap.kext` is mapped for the L450; it should fit as is.
 3. Built for **OpenCore 1.0.8**; `ocvalidate` 1.0.8 reports no issues. If you use another OpenCore
    version, update OpenCore.efi, BOOTx64.efi and the drivers together and re-run `ocvalidate`.
